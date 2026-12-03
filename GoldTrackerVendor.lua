@@ -1,6 +1,6 @@
 -- GoldTracker vendor assistant.
--- Shows vendor sell prices alongside the latest local Auctionator scan estimate.
--- Double-click a row to sell that entire bag stack to the currently open merchant.
+-- Lists bag items with vendor value and a local Auctionator scan estimate.
+-- Auction House prices are estimates from local scan data, never guaranteed live prices.
 
 local DOUBLE_CLICK_SECONDS = 0.35
 local ROW_HEIGHT = 31
@@ -11,11 +11,17 @@ local function GetBagItemInfo(bag, slot)
     if C_Container and C_Container.GetContainerItemInfo then
         local info = C_Container.GetContainerItemInfo(bag, slot)
         if info then
-            return info.iconFileID, info.stackCount or 1, info.hyperlink, info.isLocked
+            local link = info.hyperlink
+            if not link and C_Container.GetContainerItemLink then
+                link = C_Container.GetContainerItemLink(bag, slot)
+            end
+            return info.iconFileID, info.stackCount or 1, link, info.isLocked
         end
         return nil
     end
+    if not GetContainerItemInfo then return nil end
     local icon, count, _, _, _, _, link, _, _, _, _, _, _, _, locked = GetContainerItemInfo(bag, slot)
+    if not link and GetContainerItemLink then link = GetContainerItemLink(bag, slot) end
     return icon, count or 1, link, locked
 end
 
@@ -23,12 +29,19 @@ local function GetItemSellPrice(link)
     if not link then return 0 end
     local info = (C_Item and C_Item.GetItemInfo) or GetItemInfo
     if not info then return 0 end
-
-    -- pcall adds its success flag at position 1; GetItemInfo's sellPrice is
-    -- its 11th return value, therefore it is at position 12 in this table.
+    -- pcall adds a success flag; sellPrice is GetItemInfo's 11th return value.
     local result = { pcall(info, link) }
     if not result[1] then return 0 end
     return tonumber(result[12]) or 0
+end
+
+local function RequestItemData(itemID)
+    if not itemID then return end
+    if C_Item and C_Item.RequestLoadItemDataByID then
+        pcall(C_Item.RequestLoadItemDataByID, itemID)
+    elseif RequestLoadItemDataByID then
+        pcall(RequestLoadItemDataByID, itemID)
+    end
 end
 
 local function ItemID(link)
@@ -77,6 +90,39 @@ local function GetAuctionPrice(itemID)
         end
     end
     return nil
+end
+
+local function GetHistory(itemID)
+    local snapshots = GoldTrackerDB and GoldTrackerDB.snap
+    if not itemID or type(snapshots) ~= "table" then return nil end
+    local prices, latestDay
+    prices = {}
+    for key, days in pairs(snapshots) do
+        local keyText = tostring(key)
+        local id = tonumber(keyText:match("^(%d+)"))
+            or tonumber(keyText:match("^gr:(%d+):"))
+            or tonumber(keyText:match("^item:(%d+)"))
+        if id == itemID and type(days) == "table" then
+            for day, sample in pairs(days) do
+                local dayNumber = tonumber(day)
+                local price = type(sample) == "table" and tonumber(sample.p) or nil
+                if dayNumber and price and price > 0 then
+                    prices[#prices + 1] = price
+                    if not latestDay or dayNumber > latestDay then latestDay = dayNumber end
+                end
+            end
+        end
+    end
+    if #prices == 0 then return nil end
+    table.sort(prices)
+    local n = #prices
+    local median
+    if n % 2 == 1 then
+        median = prices[(n + 1) / 2]
+    else
+        median = (prices[n / 2] + prices[n / 2 + 1]) / 2
+    end
+    return median, n, latestDay
 end
 
 local function GetAHCommission()
@@ -134,6 +180,7 @@ hint:SetText("Double-clique une pile pour la vendre au PNJ.")
 
 local rows = {}
 local lastClick = { bag = nil, slot = nil, time = 0 }
+local refreshQueued = false
 
 local function MakeRow(index)
     local button = CreateFrame("Button", nil, panel)
@@ -170,6 +217,7 @@ local function MakeRow(index)
             else
                 GameTooltip:AddLine("Prix HDV inconnu : aucun prix trouvé dans le scan local.", 0.75, 0.75, 0.75, true)
             end
+            if self.historyText then GameTooltip:AddLine(self.historyText, 0.8, 0.75, 0.5, true) end
             GameTooltip:AddLine("Double-clique pour vendre toute la pile au marchand.", 1, 0.82, 0)
             GameTooltip:Show()
         end
@@ -215,27 +263,31 @@ local function RefreshVendorList()
         end
         for slot = 1, slots or 0 do
             local icon, count, link, locked = GetBagItemInfo(bag, slot)
-            if link and not locked then
+            if link then
                 local itemID = ItemID(link)
                 local vendorUnit = GetItemSellPrice(link)
-                if vendorUnit > 0 then
-                    local auctionUnit = GetAuctionPrice(itemID)
-                    local auctionNetUnit = auctionUnit and math.floor(auctionUnit * (100 - commission) / 100) or nil
-                    local isVendorBetter = auctionNetUnit and vendorUnit > auctionNetUnit
-                    items[#items + 1] = {
-                        bag = bag,
-                        slot = slot,
-                        icon = icon,
-                        count = count,
-                        link = link,
-                        vendorUnit = vendorUnit,
-                        vendorTotal = vendorUnit * count,
-                        auctionUnit = auctionUnit,
-                        auctionNetUnit = auctionNetUnit,
-                        advantage = auctionNetUnit and (vendorUnit - auctionNetUnit) or nil,
-                        vendorBetter = isVendorBetter,
-                    }
-                end
+                if vendorUnit <= 0 and itemID then RequestItemData(itemID) end
+                local auctionUnit = GetAuctionPrice(itemID)
+                local auctionNetUnit = auctionUnit and math.floor(auctionUnit * (100 - commission) / 100) or nil
+                local isVendorBetter = vendorUnit > 0 and auctionNetUnit and vendorUnit > auctionNetUnit or false
+                local historyMedian, historyCount, historyDay = GetHistory(itemID)
+                local ageDays = historyDay and math.max(0, math.floor(time() / 86400) - historyDay) or nil
+                items[#items + 1] = {
+                    bag = bag,
+                    slot = slot,
+                    icon = icon,
+                    count = count,
+                    link = link,
+                    vendorUnit = vendorUnit,
+                    vendorTotal = vendorUnit * count,
+                    auctionUnit = auctionUnit,
+                    auctionNetUnit = auctionNetUnit,
+                    advantage = auctionNetUnit and (vendorUnit - auctionNetUnit) or nil,
+                    vendorBetter = isVendorBetter,
+                    historyMedian = historyMedian,
+                    historyCount = historyCount,
+                    historyAge = ageDays,
+                }
             end
         end
     end
@@ -252,23 +304,33 @@ local function RefreshVendorList()
         local item = items[i]
         if item then
             button.bag, button.slot, button.link, button.locked = item.bag, item.slot, item.link, false
-            button.vendorUnitText = FormatMoney(item.vendorUnit)
+            button.vendorUnitText = item.vendorUnit > 0 and FormatMoney(item.vendorUnit) or "chargement…"
             button.auctionUnitText = item.auctionUnit and FormatMoney(item.auctionUnit) or nil
             button.auctionNetText = item.auctionNetUnit and FormatMoney(item.auctionNetUnit) or nil
+            if item.historyMedian then
+                button.historyText = "Historique GoldTracker : médiane " .. FormatMoney(item.historyMedian) ..
+                    " sur " .. item.historyCount .. " jour(s), dernier relevé il y a " .. item.historyAge .. " jour(s)."
+            else
+                button.historyText = "Pas encore d'historique GoldTracker multi-jours pour cet objet."
+            end
             button.icon:SetTexture(item.icon)
 
             if item.vendorBetter then
                 button.background:SetColorTexture(0.08, 0.30, 0.12, 0.72)
                 button.label:SetTextColor(0.45, 1, 0.45)
                 button.label:SetText(item.link .. " |cff66ff66PNJ +" .. FormatMoney(item.advantage) .. "/u|r  |cffaaaaaa×" .. item.count .. "|r")
-            elseif item.auctionNetUnit then
+            elseif item.auctionNetUnit and item.vendorUnit > 0 then
                 button.background:SetColorTexture(0.10, 0.13, 0.22, 0.55)
                 button.label:SetTextColor(0.75, 0.82, 1)
                 button.label:SetText(item.link .. " |cff9bbcffHDV +" .. FormatMoney(item.auctionNetUnit - item.vendorUnit) .. "/u|r  |cffaaaaaa×" .. item.count .. "|r")
-            else
+            elseif item.vendorUnit > 0 then
                 button.background:SetColorTexture(0.12, 0.14, 0.17, 0.55)
                 button.label:SetTextColor(1, 1, 1)
                 button.label:SetText(item.link .. " |cffaaaaaaPNJ " .. FormatMoney(item.vendorUnit) .. "/u ×" .. item.count .. "|r")
+            else
+                button.background:SetColorTexture(0.22, 0.16, 0.07, 0.55)
+                button.label:SetTextColor(1, 0.82, 0.45)
+                button.label:SetText(item.link .. " |cffffcc66prix en chargement|r  |cffaaaaaa×" .. item.count .. "|r")
             end
             button:Show()
         else
@@ -278,11 +340,30 @@ local function RefreshVendorList()
     end
 
     if #items == 0 then
-        hint:SetText("Aucun objet vendable trouvé dans les sacs.")
+        hint:SetText("Lecture des sacs… si vide, réessaie dans un instant.")
     elseif #items > ROWS_PER_PAGE then
         hint:SetText("Vert = PNJ plus rentable. Affichage des " .. ROWS_PER_PAGE .. " piles prioritaires.")
     else
         hint:SetText("Vert = PNJ plus rentable. Double-clique une pile pour la vendre.")
+    end
+end
+
+local function QueueRefresh()
+    if refreshQueued then return end
+    refreshQueued = true
+    local function run()
+        refreshQueued = false
+        RefreshVendorList()
+    end
+    if C_Timer and C_Timer.After then C_Timer.After(0, run) else run() end
+end
+
+local function RefreshAfterMerchantOpens()
+    QueueRefresh()
+    if C_Timer and C_Timer.After then
+        C_Timer.After(0.15, QueueRefresh)
+        C_Timer.After(0.6, QueueRefresh)
+        C_Timer.After(1.5, QueueRefresh)
     end
 end
 
@@ -291,15 +372,24 @@ panel:Hide()
 local events = CreateFrame("Frame")
 events:RegisterEvent("MERCHANT_SHOW")
 events:RegisterEvent("MERCHANT_CLOSED")
+events:RegisterEvent("BAG_UPDATE")
 events:RegisterEvent("BAG_UPDATE_DELAYED")
+events:RegisterEvent("GET_ITEM_INFO_RECEIVED")
+events:RegisterEvent("PLAYER_ENTERING_WORLD")
+if C_Item and C_Item.RequestLoadItemDataByID then
+    pcall(events.RegisterEvent, events, "ITEM_DATA_LOAD_RESULT")
+end
 events:SetScript("OnEvent", function(_, event)
     if event == "MERCHANT_SHOW" then
         panel:Show()
-        RefreshVendorList()
+        RefreshAfterMerchantOpens()
     elseif event == "MERCHANT_CLOSED" then
         panel:Hide()
         lastClick.bag, lastClick.slot, lastClick.time = nil, nil, 0
-    elseif event == "BAG_UPDATE_DELAYED" then
-        RefreshVendorList()
+    elseif event == "PLAYER_ENTERING_WORLD" then
+        if MerchantFrame and MerchantFrame:IsShown() then RefreshAfterMerchantOpens() end
+    elseif event == "BAG_UPDATE" or event == "BAG_UPDATE_DELAYED"
+        or event == "GET_ITEM_INFO_RECEIVED" or event == "ITEM_DATA_LOAD_RESULT" then
+        QueueRefresh()
     end
 end)
