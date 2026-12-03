@@ -23,8 +23,12 @@ local function GetItemSellPrice(link)
     if not link then return 0 end
     local info = (C_Item and C_Item.GetItemInfo) or GetItemInfo
     if not info then return 0 end
-    local ok, _, _, _, _, _, _, _, _, _, price = pcall(info, link)
-    return ok and tonumber(price) or 0
+
+    -- pcall adds its success flag at position 1; GetItemInfo's sellPrice is
+    -- its 11th return value, therefore it is at position 12 in this table.
+    local result = { pcall(info, link) }
+    if not result[1] then return 0 end
+    return tonumber(result[12]) or 0
 end
 
 local function ItemID(link)
@@ -33,7 +37,6 @@ end
 
 local function EntryPrice(entry)
     if type(entry) ~= "table" then return nil end
-    -- Auctionator scan database records commonly store minimum buyout in `m`.
     return tonumber(entry.m) or tonumber(entry.minBuyout) or tonumber(entry.minBuyoutPrice)
 end
 
@@ -58,7 +61,6 @@ local function GetAuctionPrice(itemID)
     local source = AUCTIONATOR_PRICE_DATABASE
     local realm = (GetRealmName and GetRealmName()) or ""
 
-    -- Prefer the current realm's local scan if the database is realm-indexed.
     for key, items in pairs(source) do
         if type(items) == "table" and realm ~= "" and tostring(key):find(realm, 1, true) then
             local price = FindItemPrice(items, itemID)
@@ -66,7 +68,6 @@ local function GetAuctionPrice(itemID)
         end
     end
 
-    -- Support databases stored directly at the root and older/unscoped layouts.
     local price = FindItemPrice(source, itemID)
     if price then return price end
     for _, items in pairs(source) do
