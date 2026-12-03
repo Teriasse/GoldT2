@@ -8,3 +8,4 @@
 
 GoldTracker.lua
 GoldTrackerVendor.lua
+GoldTrackerMarket.lua
