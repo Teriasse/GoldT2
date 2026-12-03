@@ -382,9 +382,17 @@ local function RefreshVendorList()
 
     local newItems = {}
     local bagCount = NUM_BAG_SLOTS or 4
+    local bagIndices = {}
+    for bag = 0, bagCount do bagIndices[#bagIndices + 1] = bag end
+
+    -- The reagent/crafting bag is a separate container after the regular bag slots.
+    local reagentBag = Enum and Enum.BagIndex and Enum.BagIndex.ReagentBag
+    if type(reagentBag) ~= "number" then reagentBag = bagCount + 1 end
+    if reagentBag > bagCount then bagIndices[#bagIndices + 1] = reagentBag end
+
     local commission = GetAHCommission()
 
-    for bag = 0, bagCount do
+    for _, bag in ipairs(bagIndices) do
         local slots
         if C_Container and C_Container.GetContainerNumSlots then
             slots = C_Container.GetContainerNumSlots(bag)
