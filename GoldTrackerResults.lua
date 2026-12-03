@@ -1,68 +1,47 @@
--- Captures /gt command output and presents it in a readable, scrollable window.
--- The slash handler used by the addon menu is wrapped too, so both entry points
--- share exactly the same presentation.
+-- GoldTrackerResults.lua
+-- Replacement command presentation for GoldTracker.
+-- It avoids interception of the global print function and captures command
+-- output through the GoldTracker Out/Say functions that are shared by both
+-- slash commands and addon menu buttons.
 
 local WINDOW_WIDTH = 560
 local WINDOW_HEIGHT = 430
 local MAX_LINES = 500
-local CAPTURE_SECONDS = 2.0
 
 local lines = {}
-local captureUntil = 0
-local captureToken = 0
-local originalPrint = _G.print
 local resultText
 local resultScroll
 local frame
 
 local function StripColors(text)
     text = tostring(text or "")
-    text = text:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|r", "")
+    text = text:gsub("|c%x%x%x%x%x%x%x%x", "")
+        :gsub("|r", "")
+        :gsub("|H.-|h(.-)|h", "%1")
     return text
 end
 
 local function UpdateText()
-    if not resultText then return end
+    if not resultText or not resultScroll then return end
     resultText:SetText(table.concat(lines, "\n"))
-    if resultText.GetStringHeight then
-        local height = math.max(resultScroll:GetHeight(), resultText:GetStringHeight() + 12)
-        resultText:SetHeight(height)
-    end
+    local height = math.max(resultScroll:GetHeight() or 1, (resultText:GetStringHeight() or 12) + 12)
+    resultText:SetHeight(height)
     resultScroll:SetVerticalScroll(resultScroll:GetVerticalScrollRange() or 0)
+end
+
+local function ResetAndShow(command)
+    lines = {
+        "GoldTracker  |  Résultat de : /gt " .. (command ~= "" and command or "(commande)"),
+        "────────────────────────────────────────────────────────",
+    }
+    if frame then frame:Show() end
+    UpdateText()
 end
 
 local function AddLine(text)
     lines[#lines + 1] = StripColors(text)
     while #lines > MAX_LINES do table.remove(lines, 1) end
     UpdateText()
-end
-
-local function ShowResults(command)
-    if not frame then return end
-    lines = {
-        "GoldTracker  |  Résultat de : /gt " .. (command ~= "" and command or "(commande)"),
-        "────────────────────────────────────────────────────────",
-    }
-    frame:Show()
-    UpdateText()
-end
-
-local function IsGoldTrackerPrint()
-    if not debugstack then return true end
-    local ok, stack = pcall(debugstack, 3, 12, 12)
-    return ok and type(stack) == "string" and stack:find("GoldTracker.lua", 1, true) ~= nil
-end
-
-_G.print = function(...)
-    if GetTime and GetTime() <= captureUntil and IsGoldTrackerPrint() then
-        local parts = {}
-        for i = 1, select("#", ...) do
-            parts[#parts + 1] = tostring(select(i, ...))
-        end
-        AddLine(table.concat(parts, " "))
-        return
-    end
-    return originalPrint(...)
 end
 
 local function BuildWindow()
@@ -104,7 +83,8 @@ local function BuildWindow()
     resultScroll:SetPoint("BOTTOMRIGHT", -34, 43)
     resultScroll:EnableMouseWheel(true)
     resultScroll:SetScript("OnMouseWheel", function(self, delta)
-        self:SetVerticalScroll(math.max(0, math.min(self:GetVerticalScroll() - delta * 36, self:GetVerticalScrollRange())))
+        local range = self:GetVerticalScrollRange() or 0
+        self:SetVerticalScroll(math.max(0, math.min((self:GetVerticalScroll() or 0) - delta * 36, range)))
     end)
 
     local child = CreateFrame("Frame", nil, resultScroll)
@@ -126,36 +106,30 @@ end
 
 BuildWindow()
 
-local function WrapCommandHandler()
-    local previous = SlashCmdList and SlashCmdList.GOLDTRACKER
-    if type(previous) ~= "function" or previous.gtResultsWrapped then return end
+_G.GoldTrackerCommandResultsAPI = {
+    AddLine = AddLine,
+    ResetAndShow = ResetAndShow,
+}
 
+-- Wrap the slash handler after GoldTracker.lua has created it.
+local previous = SlashCmdList and SlashCmdList.GOLDTRACKER
+if type(previous) == "function" and not previous.gtResultsWrapped then
     local wrapped = function(input)
         local command = tostring(input or ""):match("^%s*(.-)%s*$") or ""
-        captureToken = captureToken + 1
-        local token = captureToken
-        captureUntil = GetTime() + CAPTURE_SECONDS
-        ShowResults(command)
-
+        ResetAndShow(command)
         local ok, err = pcall(previous, input)
         if not ok then
             AddLine("Erreur pendant l'exécution : " .. tostring(err))
-        end
-
-        if C_Timer and C_Timer.After then
-            C_Timer.After(CAPTURE_SECONDS + 0.1, function()
-                if token == captureToken then
-                    captureUntil = 0
+        elseif #lines <= 2 then
+            if C_Timer and C_Timer.After then
+                C_Timer.After(0.4, function()
                     if #lines <= 2 then AddLine("Commande exécutée, sans sortie texte.") end
-                end
-            end)
-        else
-            captureUntil = 0
-            if #lines <= 2 then AddLine("Commande exécutée, sans sortie texte.") end
+                end)
+            else
+                AddLine("Commande exécutée, sans sortie texte.")
+            end
         end
     end
     wrapped.gtResultsWrapped = true
     SlashCmdList.GOLDTRACKER = wrapped
 end
-
-WrapCommandHandler()
