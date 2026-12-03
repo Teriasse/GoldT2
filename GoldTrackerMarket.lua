@@ -2,9 +2,10 @@
 -- Auctionator prices are estimates; this module never implies a sale is guaranteed.
 
 local UPDATE_DELAY = 0.15
-local DEFAULT_AH_COMMISSION = 5
 local installedRows = setmetatable({}, { __mode = "k" })
 local prices = {}
+local historyByItem = {}
+local subtitleUpdated = false
 
 local function ItemID(link)
     return tonumber(tostring(link or ""):match("item:(%d+)"))
@@ -29,6 +30,8 @@ local function PriceEntry(entry)
     return price and price > 0 and price or nil
 end
 
+-- Only rebuild these indexes when opening the merchant or after an AH scan.
+-- In particular, bag updates must not rescan Auctionator's entire price database.
 local function BuildAuctionPriceIndex()
     local result = {}
     local source = AUCTIONATOR_PRICE_DATABASE
@@ -58,39 +61,58 @@ local function BuildAuctionPriceIndex()
     return result
 end
 
-local function GetHistory(itemID)
+-- Build a single history index. The former per-row lookup walked every saved
+-- snapshot repeatedly, which became expensive with a large scan history.
+local function BuildHistoryIndex()
+    local result = {}
     local snapshots = GoldTrackerDB and GoldTrackerDB.snap
-    if type(snapshots) ~= "table" then return nil end
+    if type(snapshots) ~= "table" then return result end
 
-    local samples = {}
     for key, days in pairs(snapshots) do
-        if KeyItemID(key) == itemID and type(days) == "table" then
+        local id = KeyItemID(key)
+        if id and type(days) == "table" then
+            local record = result[id]
+            if not record then
+                record = { byDay = {} }
+                result[id] = record
+            end
             for day, sample in pairs(days) do
                 local dayNumber = tonumber(day)
                 local price = type(sample) == "table" and tonumber(sample.p) or nil
                 if dayNumber and price and price > 0 then
-                    samples[#samples + 1] = { day = dayNumber, price = price }
+                    record.byDay[dayNumber] = price
                 end
             end
         end
     end
-    if #samples == 0 then return nil end
 
-    table.sort(samples, function(a, b) return a.day < b.day end)
-    local pricesForMedian = {}
-    for _, sample in ipairs(samples) do pricesForMedian[#pricesForMedian + 1] = sample.price end
-    table.sort(pricesForMedian)
-    local n = #pricesForMedian
-    local median = n % 2 == 1
-        and pricesForMedian[(n + 1) / 2]
-        or (pricesForMedian[n / 2] + pricesForMedian[n / 2 + 1]) / 2
+    for _, record in pairs(result) do
+        local samples = {}
+        for day, price in pairs(record.byDay) do
+            samples[#samples + 1] = { day = day, price = price }
+        end
+        table.sort(samples, function(a, b) return a.day < b.day end)
+        record.byDay = nil
+        record.samples = samples
+        record.count = #samples
 
-    return {
-        samples = samples,
-        count = n,
-        median = median,
-        latest = samples[n],
-    }
+        local values = {}
+        for i, sample in ipairs(samples) do values[i] = sample.price end
+        table.sort(values)
+        local n = #values
+        if n > 0 then
+            record.median = n % 2 == 1 and values[(n + 1) / 2]
+                or (values[n / 2] + values[n / 2 + 1]) / 2
+        end
+        if n > 1 then
+            local previousCount = n - 1
+            record.previousMedian = previousCount % 2 == 1
+                and values[(previousCount + 1) / 2]
+                or (values[previousCount / 2] + values[previousCount / 2 + 1]) / 2
+        end
+        record.latest = samples[n]
+    end
+    return result
 end
 
 local function GetWatch(itemID)
@@ -106,19 +128,10 @@ local function GetAlert(itemID, currentPrice, history)
     if threshold and currentPrice <= threshold then
         return "Prix estimé sous le seuil suivi (" .. FormatMoney(threshold) .. ")."
     end
-    if not threshold and history and history.count >= 4 then
-        local baseline = {}
-        for i = 1, #history.samples - 1 do
-            baseline[#baseline + 1] = history.samples[i].price
-        end
-        table.sort(baseline)
-        local n = #baseline
-        local median = n % 2 == 1
-            and baseline[(n + 1) / 2]
-            or (baseline[n / 2] + baseline[n / 2 + 1]) / 2
-        if median >= 100 and currentPrice <= median * 0.7 then
-            return "Prix estimé au moins 30 % sous la médiane précédente (" .. FormatMoney(median) .. ")."
-        end
+    local baseline = history and history.previousMedian
+    if not threshold and history and history.count >= 4 and baseline and baseline >= 100
+        and currentPrice <= baseline * 0.7 then
+        return "Prix estimé au moins 30 % sous la médiane précédente (" .. FormatMoney(baseline) .. ")."
     end
     return nil
 end
@@ -137,7 +150,7 @@ local function AddMarketDetails(button)
     if not id then return end
 
     local current = prices[id]
-    local history = GetHistory(id)
+    local history = historyByItem[id]
     local alert = GetAlert(id, current, history)
 
     GameTooltip:AddLine(" ")
@@ -175,7 +188,7 @@ local function RefreshRow(button)
     end
 
     local id = ItemID(button.link)
-    local alert = id and GetAlert(id, prices[id], GetHistory(id))
+    local alert = id and GetAlert(id, prices[id], historyByItem[id])
     if alert then
         button.gtAlertMark:SetText("|cffff3434!|r")
         button.gtAlertMark:Show()
@@ -185,12 +198,12 @@ local function RefreshRow(button)
 end
 
 local function InstallRow(button)
-    if installedRows[button] then
-        RefreshRow(button)
-        return
-    end
+    if installedRows[button] then return end
     installedRows[button] = true
-    button:HookScript("OnEnter", AddMarketDetails)
+    button:HookScript("OnEnter", function(self)
+        RefreshRow(self)
+        AddMarketDetails(self)
+    end)
     button:HookScript("OnShow", function(self) RefreshRow(self) end)
     RefreshRow(button)
 end
@@ -204,32 +217,43 @@ local function Visit(parent, depth)
     end
 end
 
-local function RefreshMerchant()
-    prices = BuildAuctionPriceIndex()
+local function RefreshMerchant(rebuildIndexes)
+    if rebuildIndexes then
+        prices = BuildAuctionPriceIndex()
+        historyByItem = BuildHistoryIndex()
+    end
+
     local panel = _G.GoldTrackerVendorAssistant
     if not panel then return end
 
-    for _, region in ipairs({ panel:GetRegions() }) do
-        if region.GetText and region:GetText() == "Vert = PNJ • Orangé = lié/PNJ uniquement" then
-            region:SetText("HDV = estimation locale, vente non garantie.")
-            break
+    if not subtitleUpdated then
+        for _, region in ipairs({ panel:GetRegions() }) do
+            if region.GetText and region:GetText() == "Vert = PNJ • Orangé = lié/PNJ uniquement" then
+                region:SetText("HDV = estimation locale, vente non garantie.")
+                subtitleUpdated = true
+                break
+            end
         end
     end
     Visit(panel, 0)
 end
 
+local function QueueRefresh(rebuildIndexes)
+    if C_Timer and C_Timer.After then
+        C_Timer.After(UPDATE_DELAY, function() RefreshMerchant(rebuildIndexes) end)
+    else
+        RefreshMerchant(rebuildIndexes)
+    end
+end
+
 local events = CreateFrame("Frame")
-for _, event in ipairs({ "MERCHANT_SHOW", "BAG_UPDATE_DELAYED", "AUCTION_HOUSE_CLOSED", "GET_ITEM_INFO_RECEIVED" }) do
+for _, event in ipairs({ "MERCHANT_SHOW", "AUCTION_HOUSE_CLOSED" }) do
     pcall(events.RegisterEvent, events, event)
 end
 events:SetScript("OnEvent", function(_, event)
+    -- Bag contents are already refreshed by GoldTrackerVendor. Row marks are
+    -- checked lazily on show/hover, avoiding work on every bag-update event.
     if event == "MERCHANT_SHOW" or event == "AUCTION_HOUSE_CLOSED" then
-        if C_Timer and C_Timer.After then
-            C_Timer.After(UPDATE_DELAY, RefreshMerchant)
-        else
-            RefreshMerchant()
-        end
-    elseif MerchantFrame and MerchantFrame:IsShown() then
-        RefreshMerchant()
+        QueueRefresh(true)
     end
 end)
