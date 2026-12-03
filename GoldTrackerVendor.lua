@@ -15,14 +15,23 @@ local function GetBagItemInfo(bag, slot)
             if not link and C_Container.GetContainerItemLink then
                 link = C_Container.GetContainerItemLink(bag, slot)
             end
-            return info.iconFileID, info.stackCount or 1, link, info.isLocked
+            return info.iconFileID, info.stackCount or 1, link, info.isLocked, info
         end
         return nil
     end
     if not GetContainerItemInfo then return nil end
     local icon, count, _, _, _, _, link, _, _, _, _, _, _, _, locked = GetContainerItemInfo(bag, slot)
     if not link and GetContainerItemLink then link = GetContainerItemLink(bag, slot) end
-    return icon, count or 1, link, locked
+    return icon, count or 1, link, locked, nil
+end
+
+local function IsItemBound(bag, slot, info)
+    if info and type(info.isBound) == "boolean" then return info.isBound end
+    if C_Item and C_Item.IsBound and ItemLocation and ItemLocation.CreateFromBagAndSlot then
+        local ok, bound = pcall(C_Item.IsBound, ItemLocation:CreateFromBagAndSlot(bag, slot))
+        if ok and type(bound) == "boolean" then return bound end
+    end
+    return false
 end
 
 local function GetItemSellPrice(link)
@@ -95,8 +104,7 @@ end
 local function GetHistory(itemID)
     local snapshots = GoldTrackerDB and GoldTrackerDB.snap
     if not itemID or type(snapshots) ~= "table" then return nil end
-    local prices, latestDay
-    prices = {}
+    local prices, latestDay = {}, nil
     for key, days in pairs(snapshots) do
         local keyText = tostring(key)
         local id = tonumber(keyText:match("^(%d+)"))
@@ -116,12 +124,7 @@ local function GetHistory(itemID)
     if #prices == 0 then return nil end
     table.sort(prices)
     local n = #prices
-    local median
-    if n % 2 == 1 then
-        median = prices[(n + 1) / 2]
-    else
-        median = (prices[n / 2] + prices[n / 2 + 1]) / 2
-    end
+    local median = n % 2 == 1 and prices[(n + 1) / 2] or (prices[n / 2] + prices[n / 2 + 1]) / 2
     return median, n, latestDay
 end
 
@@ -170,7 +173,7 @@ local subtitle = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall"
 subtitle:SetPoint("TOPLEFT", title, "BOTTOMLEFT", 0, -4)
 subtitle:SetWidth(258)
 subtitle:SetJustifyH("LEFT")
-subtitle:SetText("PNJ comparé au dernier scan Auctionator (commission déduite).")
+subtitle:SetText("Vert = PNJ plus rentable • Orangé = objet lié, vente PNJ uniquement")
 
 local hint = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
 hint:SetPoint("BOTTOMLEFT", 15, 13)
@@ -211,7 +214,9 @@ local function MakeRow(index)
             GameTooltip:SetHyperlink(self.link)
             GameTooltip:AddLine(" ")
             GameTooltip:AddLine("Prix marchand : " .. (self.vendorUnitText or "inconnu"), 1, 0.82, 0.2)
-            if self.auctionUnitText then
+            if self.isBound then
+                GameTooltip:AddLine("Objet lié : ne peut pas être vendu à l'hôtel des ventes.", 1, 0.65, 0.2, true)
+            elseif self.auctionUnitText then
                 GameTooltip:AddLine("Prix HDV estimé (dernier scan) : " .. self.auctionUnitText, 0.55, 0.8, 1)
                 GameTooltip:AddLine("Net HDV estimé après commission : " .. self.auctionNetText, 0.55, 0.8, 1)
             else
@@ -262,37 +267,32 @@ local function RefreshVendorList()
             slots = 0
         end
         for slot = 1, slots or 0 do
-            local icon, count, link, locked = GetBagItemInfo(bag, slot)
+            local icon, count, link, locked, info = GetBagItemInfo(bag, slot)
             if link then
                 local itemID = ItemID(link)
+                local bound = IsItemBound(bag, slot, info)
                 local vendorUnit = GetItemSellPrice(link)
                 if vendorUnit <= 0 and itemID then RequestItemData(itemID) end
-                local auctionUnit = GetAuctionPrice(itemID)
+                local auctionUnit = bound and nil or GetAuctionPrice(itemID)
                 local auctionNetUnit = auctionUnit and math.floor(auctionUnit * (100 - commission) / 100) or nil
-                local isVendorBetter = vendorUnit > 0 and auctionNetUnit and vendorUnit > auctionNetUnit or false
+                local vendorBetter = not bound and vendorUnit > 0 and auctionNetUnit and vendorUnit > auctionNetUnit or false
                 local historyMedian, historyCount, historyDay = GetHistory(itemID)
                 local ageDays = historyDay and math.max(0, math.floor(time() / 86400) - historyDay) or nil
                 items[#items + 1] = {
-                    bag = bag,
-                    slot = slot,
-                    icon = icon,
-                    count = count,
-                    link = link,
-                    vendorUnit = vendorUnit,
-                    vendorTotal = vendorUnit * count,
-                    auctionUnit = auctionUnit,
+                    bag = bag, slot = slot, icon = icon, count = count, link = link,
+                    locked = locked, bound = bound, vendorUnit = vendorUnit,
+                    vendorTotal = vendorUnit * count, auctionUnit = auctionUnit,
                     auctionNetUnit = auctionNetUnit,
                     advantage = auctionNetUnit and (vendorUnit - auctionNetUnit) or nil,
-                    vendorBetter = isVendorBetter,
-                    historyMedian = historyMedian,
-                    historyCount = historyCount,
-                    historyAge = ageDays,
+                    vendorBetter = vendorBetter, historyMedian = historyMedian,
+                    historyCount = historyCount, historyAge = ageDays,
                 }
             end
         end
     end
 
     table.sort(items, function(a, b)
+        if a.bound ~= b.bound then return a.bound end
         if a.vendorBetter ~= b.vendorBetter then return a.vendorBetter end
         if a.vendorBetter and b.vendorBetter and a.advantage ~= b.advantage then
             return a.advantage > b.advantage
@@ -303,7 +303,8 @@ local function RefreshVendorList()
     for i, button in ipairs(rows) do
         local item = items[i]
         if item then
-            button.bag, button.slot, button.link, button.locked = item.bag, item.slot, item.link, false
+            button.bag, button.slot, button.link, button.locked = item.bag, item.slot, item.link, item.locked
+            button.isBound = item.bound
             button.vendorUnitText = item.vendorUnit > 0 and FormatMoney(item.vendorUnit) or "chargement…"
             button.auctionUnitText = item.auctionUnit and FormatMoney(item.auctionUnit) or nil
             button.auctionNetText = item.auctionNetUnit and FormatMoney(item.auctionNetUnit) or nil
@@ -315,7 +316,12 @@ local function RefreshVendorList()
             end
             button.icon:SetTexture(item.icon)
 
-            if item.vendorBetter then
+            if item.bound then
+                -- Orangé/ambre, comme l'indication de liaison du jeu : distinct du vert de rentabilité.
+                button.background:SetColorTexture(0.34, 0.19, 0.06, 0.78)
+                button.label:SetTextColor(1, 0.72, 0.28)
+                button.label:SetText(item.link .. " |cffffaa33LIÉ • PNJ|r  |cffaaaaaa×" .. item.count .. "|r")
+            elseif item.vendorBetter then
                 button.background:SetColorTexture(0.08, 0.30, 0.12, 0.72)
                 button.label:SetTextColor(0.45, 1, 0.45)
                 button.label:SetText(item.link .. " |cff66ff66PNJ +" .. FormatMoney(item.advantage) .. "/u|r  |cffaaaaaa×" .. item.count .. "|r")
@@ -334,17 +340,17 @@ local function RefreshVendorList()
             end
             button:Show()
         else
-            button.bag, button.slot, button.link = nil, nil, nil
+            button.bag, button.slot, button.link, button.isBound = nil, nil, nil, nil
             button:Hide()
         end
     end
 
     if #items == 0 then
-        hint:SetText("Lecture des sacs… si vide, réessaie dans un instant.")
+        hint:SetText("Aucun objet trouvé dans les sacs.")
     elseif #items > ROWS_PER_PAGE then
-        hint:SetText("Vert = PNJ plus rentable. Affichage des " .. ROWS_PER_PAGE .. " piles prioritaires.")
+        hint:SetText("Orangé = lié/PNJ uniquement • vert = PNJ plus rentable. " .. ROWS_PER_PAGE .. " piles affichées.")
     else
-        hint:SetText("Vert = PNJ plus rentable. Double-clique une pile pour la vendre.")
+        hint:SetText("Orangé = lié/PNJ uniquement • vert = PNJ plus rentable.")
     end
 end
 
@@ -370,12 +376,9 @@ end
 panel:Hide()
 
 local events = CreateFrame("Frame")
-events:RegisterEvent("MERCHANT_SHOW")
-events:RegisterEvent("MERCHANT_CLOSED")
-events:RegisterEvent("BAG_UPDATE")
-events:RegisterEvent("BAG_UPDATE_DELAYED")
-events:RegisterEvent("GET_ITEM_INFO_RECEIVED")
-events:RegisterEvent("PLAYER_ENTERING_WORLD")
+for _, event in ipairs({ "MERCHANT_SHOW", "MERCHANT_CLOSED", "BAG_UPDATE", "BAG_UPDATE_DELAYED", "GET_ITEM_INFO_RECEIVED", "PLAYER_ENTERING_WORLD" }) do
+    pcall(events.RegisterEvent, events, event)
+end
 if C_Item and C_Item.RequestLoadItemDataByID then
     pcall(events.RegisterEvent, events, "ITEM_DATA_LOAD_RESULT")
 end
@@ -388,8 +391,7 @@ events:SetScript("OnEvent", function(_, event)
         lastClick.bag, lastClick.slot, lastClick.time = nil, nil, 0
     elseif event == "PLAYER_ENTERING_WORLD" then
         if MerchantFrame and MerchantFrame:IsShown() then RefreshAfterMerchantOpens() end
-    elseif event == "BAG_UPDATE" or event == "BAG_UPDATE_DELAYED"
-        or event == "GET_ITEM_INFO_RECEIVED" or event == "ITEM_DATA_LOAD_RESULT" then
+    else
         QueueRefresh()
     end
 end)
