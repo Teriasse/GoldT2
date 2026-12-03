@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: GoldTracker
+## Notes: Or par heure, prix PNJ/HDV, objets volatils et les plus vendus (lit les données d'Auctionator)
+## Author: Atriou
+## Version: 0.1
+## SavedVariables: GoldTrackerDB
+## OptionalDeps: Auctionator
+
+GoldTracker.lua
