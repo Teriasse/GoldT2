@@ -112,8 +112,9 @@ _G.GoldTrackerCommandResultsAPI = {
 }
 
 -- Wrap the slash handler after GoldTracker.lua has created it.
+-- Lua functions cannot be indexed for marker fields; track the wrapped handler separately.
 local previous = SlashCmdList and SlashCmdList.GOLDTRACKER
-if type(previous) == "function" and not previous.gtResultsWrapped then
+if type(previous) == "function" and previous ~= _G.GoldTrackerResultsWrappedHandler then
     local wrapped = function(input)
         local command = tostring(input or ""):match("^%s*(.-)%s*$") or ""
         ResetAndShow(command)
@@ -130,6 +131,6 @@ if type(previous) == "function" and not previous.gtResultsWrapped then
             end
         end
     end
-    wrapped.gtResultsWrapped = true
+    _G.GoldTrackerResultsWrappedHandler = wrapped
     SlashCmdList.GOLDTRACKER = wrapped
 end
