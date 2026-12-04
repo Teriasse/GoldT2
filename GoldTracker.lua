@@ -47,7 +47,20 @@ end
 local function Today() return math.floor(time() / 86400) end
 
 local muted = false
-local function Out(...) if not muted then print(...) end end
+local function Out(...)
+    if muted then return end
+
+    -- Keep normal chat output and mirror command output into the results window.
+    print(...)
+    local results = _G.GoldTrackerCommandResultsAPI
+    if results and type(results.AddLine) == "function" then
+        local parts = {}
+        for i = 1, select("#", ...) do
+            parts[i] = tostring(select(i, ...))
+        end
+        pcall(results.AddLine, table.concat(parts, "\t"))
+    end
+end
 
 local function After(sec, fn)
     if C_Timer and C_Timer.After then C_Timer.After(sec, fn) else fn() end
@@ -932,7 +945,7 @@ Section("Marché de l'hôtel des ventes", {
 })
 
 Section("Suivi et ventes", {
-    { "liste",  "Liste",  "/gt liste",  "Affiche tes objets suivis avec leur prix actuel. Pour en suivre un : /gt suivre [lien de l'objet] 30 (seuil d'alerte en pièces d'argent, facultatif). /gt oublier [lien] pour l'enlever." },
+    { "liste",  "Liste",  "/gt liste",  "Affiche tes objets suivis avec leur prix actuel. Pour en suivre un : /gt suivre [lien de l'objet] 30 (seuil d'alerte en pièces d'argent, facultatif). /gt oublier [lien] le retire." },
     { "ventes", "Ventes", "/gt ventes", "Résumé de tes ventes réelles, notées automatiquement quand tu récupères l'or dans le courrier : net, commissions, objets les plus rentables." },
 })
 
@@ -953,7 +966,7 @@ do
     t:SetPoint("TOPLEFT", 18, -12)
     t:SetWidth(500)
     t:SetJustifyH("LEFT")
-    t:SetText("|cffffd100Prérequis :|r l'addon Auctionator et quelques scans de l'hôtel des ventes sur plusieurs jours. Les prix PNJ et HDV s'affichent dans l'infobulle de chaque objet. Les réglages de commission et de dépôt sont dans la sous-page |cffffd100Vente à l'HDV|r. |cffffd100/gt options|r rouvre cette page.")
+    t:SetText("|cffffd100Prérequis :|r l'addon Auctionator et quelques scans de l'hôtel des ventes sur plusieurs jours. Les prix PNJ et HDV s'affichent dans l'infobulle de chaque objet. Les résultats des commandes /gt s'ouvrent dans une fenêtre dédiée.")
     local hgt = t:GetStringHeight()
     if not hgt or hgt < 12 then hgt = 48 end
     card:SetHeight(hgt + 26)
@@ -1085,7 +1098,7 @@ local note2 = panel2:CreateFontString(nil, "ARTWORK", "GameFontHighlightSmall")
 note2:SetPoint("TOPLEFT", cardV, "BOTTOMLEFT", 4, -10)
 note2:SetWidth(540)
 note2:SetJustifyH("LEFT")
-note2:SetText("|cffaaaaaaDépôts par défaut relevés sur un seul objet (5 % / 32 % / 60 % du prix PNJ pour 2 h / 8 h / 24 h). La commission (5 %) a été confirmée par une vente réelle. Plus la durée est longue, plus le dépôt est élevé.|r")
+note2:SetText("|cffaaaaaaDépôts par défaut relevés sur un seul objet (5 % / 32 % / 60 % du prix PNJ pour 2 h / 8 h / 24 h). La commission (5 %) a été confirmée par une vente réelle. Plus les dépôts sont élevés, plus les réajustements fréquents coûtent cher.|r")
 
 panel2:SetScript("OnShow", RefreshOpts)
 
